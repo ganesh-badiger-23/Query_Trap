@@ -12,6 +12,7 @@
     href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap"
     rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/polish.css">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
   <script>
@@ -27,7 +28,9 @@
 </head>
 
 <body>
-  <aside class="sidebar">
+  <button class="menu-toggle" id="menuToggle" aria-label="Toggle navigation" aria-expanded="false">☰</button>
+  <div class="scrim" id="scrim"></div>
+  <aside class="sidebar" id="sidebar">
     <a class="brand" href="#"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none">
           <path d="M12 3 20 6v5c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V6l8-3Z" stroke="currentColor" stroke-width="1.7" />
           <path d="m9 12 2 2 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"
@@ -59,7 +62,7 @@
         <div>
           <div class="eyebrow"><span class="eyebrow-line"></span> THREAT INTELLIGENCE</div>
           <h1>Security overview</h1>
-          <p>Real-time visibility into database activity and threat response · Sentinel :3000</p>
+          <p>Real-time visibility into database activity and threat response · <span id="sentinelHost">Sentinel</span></p>
         </div>
         <div class="heading-actions"><span class="time-select"><span class="calendar-icon">▦</span> Live session <span
               class="chevron">⌄</span></span><a class="button-secondary portal-launch" href="{{ storefront_url }}"
@@ -71,33 +74,21 @@
           <div class="stat-top"><span>Total queries analyzed</span><span class="stat-icon cyan">⌕</span></div>
           <div class="stat-value" id="totalCount">0</div>
           <div class="stat-foot"><span class="foot-live"><i></i> Live session</span><span>since page load</span></div>
-          <div class="sparkline cyan-line"><svg viewBox="0 0 130 34" preserveAspectRatio="none">
-              <path d="M1 27 C15 24 18 29 30 21S47 25 58 15 72 19 84 13 100 21 112 9 122 13 129 4" />
-            </svg></div>
         </article>
         <article class="stat-card">
-          <div class="stat-top"><span>Product searches (safe)</span><span class="stat-icon cyan">🛍️</span></div>
+          <div class="stat-top"><span>Product searches (safe)</span><span class="stat-icon cyan">◍</span></div>
           <div class="stat-value" id="productCount">0</div>
           <div class="stat-foot"><span class="foot-live" style="color:#5eead4;"><i></i> Legitimate shoppers</span></div>
-          <div class="sparkline cyan-line"><svg viewBox="0 0 130 34" preserveAspectRatio="none">
-              <path d="M1 22 C15 18 25 24 38 16S55 19 68 12 85 18 95 10 110 16 122 8 129 4" />
-            </svg></div>
         </article>
         <article class="stat-card">
           <div class="stat-top"><span>Threats detected</span><span class="stat-icon amber">⌁</span></div>
           <div class="stat-value" id="threatCount">0</div>
           <div class="stat-foot"><span class="foot-warn"><i></i> Suspicious + critical</span></div>
-          <div class="sparkline amber-line"><svg viewBox="0 0 130 34" preserveAspectRatio="none">
-              <path d="M1 29 C15 28 18 17 30 23S47 13 58 18 72 8 84 15 100 5 112 12 122 7 129 3" />
-            </svg></div>
         </article>
         <article class="stat-card">
           <div class="stat-top"><span>Honeypot diversions</span><span class="stat-icon rose">⌑</span></div>
           <div class="stat-value" id="honeypotCount">0</div>
           <div class="stat-foot"><span class="foot-rose"><i></i> Attacker contained</span></div>
-          <div class="sparkline rose-line"><svg viewBox="0 0 130 34" preserveAspectRatio="none">
-              <path d="M1 30 C15 29 18 23 30 26S47 21 58 24 72 17 84 20 100 12 112 15 122 6 129 3" />
-            </svg></div>
         </article>
         <article class="stat-card">
           <div class="stat-top"><span>Mean risk score</span><span class="stat-icon violet">◈</span></div>

@@ -5,20 +5,17 @@
   <meta name="theme-color" content="#f3f5f8"><title>Northstar Enterprise · Internal Data Hub</title>
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/honeypot.css">
+  <link rel="stylesheet" href="/static/explorer.css">
   <script>
-    window.SENTINEL_CONFIG = {
-      sentinelUrl: "{{ sentinel_url }}",
+    window.__APP__ = {
       storefrontUrl: "{{ storefront_url }}",
-      honeypotUrl: "{{ honeypot_url }}",
-      isUnified: {{ 'true' if is_unified else 'false' }},
-      serviceRole: "{{ service_role }}"
+      isUnified: {{ 'true' if is_unified else 'false' }}
     };
   </script>
 </head>
 <body>
   <aside class="hp-sidebar">
-    <a class="hp-brand" href="{{ honeypot_url }}"><span class="hp-mark">N</span><span>NORTHSTAR<small>ENTERPRISE DATA SYSTEMS</small></span></a>
+    <a class="hp-brand" href="#"><span class="hp-mark">N</span><span>NORTHSTAR<small>ENTERPRISE DATA SYSTEMS</small></span></a>
     <div class="hp-workspace"><span class="workspace-avatar">O</span><span><b>Operations Core</b><small>Primary Node</small></span><span class="hp-chevron">⌄</span></div>
     <div class="hp-nav-label">WORKSPACE</div>
     <a class="hp-nav active" href="#records"><span>▤</span>Data explorer</a>
@@ -51,6 +48,6 @@
       <footer class="hp-footer"><span>Northstar Data Infrastructure <b>·</b> Regional internal cluster</span><span>Enterprise Support <b>·</b> Documentation</span></footer>
     </div>
   </main>
-  <script src="/static/honeypot.js"></script>
+  <script src="/static/explorer.js"></script>
 </body>
 </html>

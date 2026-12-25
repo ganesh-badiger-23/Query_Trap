@@ -54,14 +54,14 @@ class TestAppEndpoints(unittest.TestCase):
 
         # Test handoff token consumption
         token = data["handoff"]
-        handoff_res = self.client.get(f"/api/handoff/{token}")
+        handoff_res = self.client.get(f"/api/handoff/{token}?view=full")
         self.assertEqual(handoff_res.status_code, 200)
         handoff_data = handoff_res.get_json()
         self.assertEqual(handoff_data["bucket"], "honeypot")
         self.assertIn("rows", handoff_data)
 
         # Single-use guarantee: second attempt should 404
-        second_attempt = self.client.get(f"/api/handoff/{token}")
+        second_attempt = self.client.get(f"/api/handoff/{token}?view=full")
         self.assertEqual(second_attempt.status_code, 404)
 
     def test_xss_payload_isolation(self):
@@ -133,12 +133,13 @@ class TestAppEndpoints(unittest.TestCase):
         # Must issue a 302 redirect
         self.assertEqual(response.status_code, 302)
         location = response.headers.get("Location", "")
-        self.assertIn("handoff=", location)
-        self.assertTrue(":5300" in location or "/honeypot" in location)
+        self.assertIn("ref=", location)
+        self.assertNotIn("honeypot", location.lower())
+        self.assertTrue(":5300" in location or "/data-explorer" in location)
 
         # Extract handoff token and verify synthetic honeypot data
-        token = location.split("handoff=")[-1]
-        handoff_res = self.client.get(f"/api/handoff/{token}")
+        token = location.split("ref=")[-1]
+        handoff_res = self.client.get(f"/api/handoff/{token}?view=full")
         self.assertEqual(handoff_res.status_code, 200)
         data = handoff_res.get_json()
         self.assertTrue(data.get("is_synthetic"))
@@ -150,7 +151,7 @@ class TestAppEndpoints(unittest.TestCase):
         response = self.client.get("/portal?port=5100", environ_base={"HTTP_HOST": "127.0.0.1:5200"})
         self.assertEqual(response.status_code, 302)
         location = response.headers.get("Location", "")
-        self.assertIn("handoff=", location)
+        self.assertIn("ref=", location)
 
     def test_synthetic_datasets_and_export(self):
         # Test synthetic datasets catalog
@@ -169,7 +170,8 @@ class TestAppEndpoints(unittest.TestCase):
                 if fmt == "json":
                     self.assertIsInstance(exp_res.get_json(), list)
                 else:
-                    self.assertIn(b"canary_token", exp_res.data)
+                    self.assertIn(b"token_id", exp_res.data)
+                    self.assertNotIn(b"canary", exp_res.data.lower())
 
 
 if __name__ == "__main__":

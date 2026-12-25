@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -24,6 +25,7 @@ from flask import Flask, jsonify, render_template, request, make_response, redir
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_socketio import SocketIO
+from werkzeug.exceptions import NotFound
 
 try:
     from backend.sentinel_gateway import DEFAULT_THRESHOLD, assess_payload, inspect_and_route, classify_query
@@ -35,7 +37,7 @@ except ImportError:
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = ROOT / "frontend"
 DATA_DIR = Path(os.environ.get("QUERY_TRAP_DATA", ROOT / "data"))
-DATA_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_PORT = int(os.environ.get("PORT", "3000"))
 SERVICE_ROLE = os.environ.get("SERVICE_ROLE", "").strip().lower()
@@ -49,9 +51,45 @@ ALLOWED_ORIGINS = [
 ]
 
 # SOC Dashboard Security Credentials
+# In production (QUERY_TRAP_ENV=production) the insecure demo defaults are refused:
+# SECRET_KEY, SOC_PASSWORD and SOC_TOKEN must be supplied through the environment.
+IS_PRODUCTION = os.environ.get("QUERY_TRAP_ENV", "development").strip().lower() == "production"
+_DEMO_DEFAULTS = {
+    "SOC_PASSWORD": "sentinel_sec_2026",
+    "SOC_TOKEN": "soc_token_live_2026",
+}
+if IS_PRODUCTION:
+    _missing = [
+        k for k in ("SECRET_KEY", "SOC_PASSWORD", "SOC_TOKEN")
+        if not os.environ.get(k) or os.environ.get(k) in _DEMO_DEFAULTS.values()
+        or os.environ.get(k, "").startswith(("change-this", "production-secret"))
+    ]
+    if _missing:
+        raise RuntimeError(
+            "QUERY_TRAP_ENV=production requires strong values for: " + ", ".join(_missing)
+        )
+
 SOC_USERNAME = os.environ.get("SOC_USERNAME", "admin")
-SOC_PASSWORD = os.environ.get("SOC_PASSWORD", "sentinel_sec_2026")
-SOC_TOKEN = os.environ.get("SOC_TOKEN", "soc_token_live_2026")
+SOC_PASSWORD = os.environ.get("SOC_PASSWORD", _DEMO_DEFAULTS["SOC_PASSWORD"])
+SOC_TOKEN = os.environ.get("SOC_TOKEN", _DEMO_DEFAULTS["SOC_TOKEN"])
+
+def _derive_soc_path() -> str:
+    """Secret login path for analysts. Nothing public links to it; every SOC route
+    answers a plain 404 to anyone who is not signed in."""
+    explicit = os.environ.get("SOC_PATH", "").strip().strip("/")
+    if explicit:
+        return "/" + explicit
+    if IS_PRODUCTION:
+        digest = hashlib.sha256(("soc-path:" + SOC_TOKEN).encode()).hexdigest()[:20]
+        return "/_" + digest
+    return "/soc-login"
+
+
+SOC_PATH = _derive_soc_path()
+# Public URL of the decoy workspace. Deliberately bland: attackers get redirected here.
+DECOY_PATH = "/" + os.environ.get("DECOY_PATH", "data-explorer").strip().strip("/")
+if IS_PRODUCTION:
+    print(f"[sentinel] SOC console login path: {SOC_PATH}", flush=True)
 
 app = Flask(
     __name__,
@@ -61,6 +99,14 @@ app = Flask(
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", secrets.token_hex(32))
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = IS_PRODUCTION and os.environ.get("INSECURE_COOKIES", "") != "1"
+
+# Behind a reverse proxy / PaaS router (Render, Fly, Railway, nginx, ...) trust
+# X-Forwarded-* so client IPs, rate limiting and scheme detection are correct.
+if os.environ.get("TRUST_PROXY", "").strip().lower() in ("1", "true", "yes"):
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
 
 # Rate Limiter: Drops traffic from IPs exceeding 50 requests per minute on sensitive endpoints
 limiter = Limiter(
@@ -71,7 +117,10 @@ limiter = Limiter(
     strategy="fixed-window",
 )
 
-socketio = SocketIO(app, async_mode="threading", cors_allowed_origins="*")
+_EXPLICIT_ORIGINS = [o for o in ALLOWED_ORIGINS if o != "*"]
+# Same-origin only by default (the dashboard is served by this app); an explicit list may widen it.
+# A wildcard is never used for the live stream.
+socketio = SocketIO(app, async_mode="threading", cors_allowed_origins=_EXPLICIT_ORIGINS or None)
 LOCK = threading.Lock()
 EVENTS: deque[dict] = deque(maxlen=100)
 COUNTS = {"safe": 0, "suspicious": 0, "honeypot": 0}
@@ -172,29 +221,61 @@ def is_soc_authenticated() -> bool:
 
 
 def soc_unauthorized_response() -> Response:
-    """Return 401 Unauthorized with WWW-Authenticate header."""
-    if request.path.startswith("/api/") or request.is_json:
-        resp = jsonify({
-            "error": "Unauthorized",
-            "message": "Authentication required for Sentinel SOC operations.",
-            "status": 401,
-        })
-        resp.status_code = 401
-        resp.headers["WWW-Authenticate"] = 'Basic realm="Sentinel SOC Security Operations"'
-        return resp
+    """Anyone who is not a signed-in analyst gets the same plain 404 as any unknown URL.
 
-    resp = make_response(
-        "<!doctype html><html><head><title>401 Unauthorized · Sentinel SOC</title></head>"
-        "<body style='font-family:sans-serif;background:#0d1117;color:#f0f6fc;padding:50px;text-align:center;'>"
-        "<h1 style='color:#f85149;margin-bottom:12px;'>401 Unauthorized</h1>"
-        "<p style='color:#8b949e;margin-bottom:24px;'>Access to Sentinel SOC Security Operations requires authentication.</p>"
-        "<p style='font-family:monospace;background:#161b22;display:inline-block;padding:8px 16px;border-radius:6px;border:1px solid #30363d;'>"
-        "Supply HTTP Basic Auth (admin / sentinel_sec_2026) or Security Token."
-        "</p></body></html>",
-        401,
-    )
-    resp.headers["WWW-Authenticate"] = 'Basic realm="Sentinel SOC Security Operations"'
+    No 401, no WWW-Authenticate realm, no branding: the SOC console must be
+    indistinguishable from a route that does not exist.
+    """
+    return NotFound().get_response(request.environ)
+
+
+def _eq(a: str, b: str) -> bool:
+    return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+_LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
+<title>Sign in</title><style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0a1018;color:#e7edf5;font:15px system-ui,sans-serif}}
+form{{width:min(340px,90vw);background:#101923;border:1px solid #1e2a37;border-radius:12px;padding:28px;display:grid;gap:14px}}
+h1{{margin:0 0 4px;font-size:20px}}label{{display:grid;gap:6px;font-size:13px;color:#9ba8b7}}
+input{{padding:10px 12px;border-radius:8px;border:1px solid #273443;background:#0a1018;color:#e7edf5;font:inherit}}
+input:focus{{outline:2px solid #38c9cf;border-color:transparent}}
+button{{padding:11px;border:0;border-radius:8px;background:#38c9cf;color:#04161a;font:600 15px system-ui;cursor:pointer}}
+.err{{color:#eb6c7a;font-size:13px;margin:0}}</style></head><body>
+<form method="post" autocomplete="off"><h1>Sign in</h1>{error}
+<label>Username<input name="username" required autofocus></label>
+<label>Password<input name="password" type="password" required></label>
+<button type="submit">Continue</button></form></body></html>"""
+
+
+def soc_login():
+    """Hidden analyst login. Registered only at SOC_PATH."""
+    if get_service_role() in ("storefront", "honeypot"):
+        return NotFound().get_response(request.environ)
+    if is_soc_authenticated():
+        return redirect("/")
+    error = ""
+    if request.method == "POST":
+        user = request.form.get("username", "")
+        pwd = request.form.get("password", "")
+        if _eq(user, SOC_USERNAME) and _eq(pwd, SOC_PASSWORD):
+            session.clear()
+            session["soc_authenticated"] = True
+            return redirect("/")
+        error = '<p class="err">Invalid credentials.</p>'
+    resp = make_response(_LOGIN_PAGE.format(error=error), 401 if error else 200)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     return resp
+
+
+def soc_logout():
+    session.pop("soc_authenticated", None)
+    return redirect("/")
+
+
+# Registered after `limiter` exists (see below the Limiter definition).
 
 
 @socketio.on("connect")
@@ -217,6 +298,45 @@ def handle_socket_connect(auth=None):
             return True
         return False
     return True
+
+
+app.add_url_rule(SOC_PATH, "soc_login", limiter.limit("10 per minute", methods=["POST"])(soc_login), methods=["GET", "POST"])
+app.add_url_rule(SOC_PATH.rstrip("/") + "/logout", "soc_logout", soc_logout, methods=["POST"])
+
+# Files that only the SOC console uses. Hidden from everyone else.
+SOC_ONLY_PATHS = ("/static/app.js", "/static/style.css", "/static/polish.css")
+
+
+@app.before_request
+def hide_soc_surface():
+    """404 the dashboard's assets for anyone who is not signed in (live stream: see _SocketGate)."""
+    if app.testing and not app.config.get("ENFORCE_SOC_AUTH_IN_TESTS", False):
+        return None
+    path = request.path
+    if path in SOC_ONLY_PATHS and not is_soc_authenticated():
+        return soc_unauthorized_response()
+    return None
+
+
+class _SocketGate:
+    """Flask-SocketIO answers /socket.io before Flask's request hooks run, so the
+    analyst-only gate for the live stream has to sit at the WSGI layer."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __call__(self, environ, start_response):
+        if environ.get("PATH_INFO", "").startswith("/socket.io"):
+            if not (app.testing and not app.config.get("ENFORCE_SOC_AUTH_IN_TESTS", False)):
+                with app.request_context(environ):
+                    gated = get_service_role() == "sentinel" or is_unified_mode()
+                    allowed = (not gated) or is_soc_authenticated()
+                if not allowed:
+                    return NotFound()(environ, start_response)
+        return self.inner(environ, start_response)
+
+
+app.wsgi_app = _SocketGate(app.wsgi_app)
 
 
 @app.errorhandler(429)
@@ -259,6 +379,29 @@ def db_session(path: Path):
         c.close()
 
 
+CATALOG_EXTRA = [
+    (4, "Brass fountain pen", "Stationery", 48.00),
+    (5, "Leather desk mat (XL)", "Workspace", 64.00),
+    (6, "Walnut monitor riser", "Workspace", 89.00),
+    (7, "Felt laptop sleeve 14in", "Accessories", 52.00),
+    (8, "Linen-bound journal", "Stationery", 22.00),
+    (9, "Cedar pen tray", "Workspace", 34.00),
+    (10, "Ceramic pour-over set", "Kitchen", 58.00),
+    (11, "Wool felt cable organizer", "Accessories", 19.00),
+    (12, "Brass bookends (pair)", "Home", 76.00),
+    (13, "Stoneware desk vase", "Home", 28.00),
+    (14, "Pocket sketchbook (3-pack)", "Stationery", 14.00),
+    (15, "Task lamp (matte black)", "Lighting", 96.00),
+    (16, "Brass desk lamp (evening)", "Lighting", 84.00),
+]
+
+
+def ensure_catalog(db: sqlite3.Connection) -> None:
+    """Grow older databases to the full storefront catalog without touching existing rows."""
+    db.executemany("INSERT OR IGNORE INTO public_catalog (id, item, category, price) VALUES (?, ?, ?, ?)", CATALOG_EXTRA)
+    db.execute("UPDATE public_catalog SET category = 'Lighting' WHERE id = 2 AND category = 'Home'")
+
+
 def init_db(path: Path, decoy: bool) -> None:
     with db_session(path) as db:
         if decoy:
@@ -294,15 +437,15 @@ def init_db(path: Path, decoy: bool) -> None:
                 db.executemany(
                     "INSERT INTO users (id, name, email, role) VALUES (?, ?, ?, ?)",
                     [
-                        (101, "Morgan Vale", "mvale@internal-decoy.corp", "auditor"),
-                        (102, "Riley Chen", "rchen@internal-decoy.corp", "finance_temp"),
+                        (101, "Morgan Vale", "mvale@internal.corp", "auditor"),
+                        (102, "Riley Chen", "rchen@internal.corp", "finance_temp"),
                     ],
                 )
                 db.executemany(
                     "INSERT INTO financial_records (id, account, balance, currency) VALUES (?, ?, ?, ?)",
                     [
-                        (1, "DECOY-0041-A", 18450.00, "USD"),
-                        (2, "DECOY-0042-B", 9200.50, "USD"),
+                        (1, "ACCT-0041-A", 18450.00, "USD"),
+                        (2, "ACCT-0042-B", 9200.50, "USD"),
                     ],
                 )
                 db.executemany(
@@ -398,6 +541,9 @@ def load_persisted_events() -> None:
 
 init_db(DATA_DIR / "production.db", decoy=False)
 init_db(DATA_DIR / "honeypot.db", decoy=True)
+for _db_name in ("production.db", "honeypot.db"):
+    with db_session(DATA_DIR / _db_name) as _db:
+        ensure_catalog(_db)
 load_persisted_events()
 
 
@@ -460,6 +606,9 @@ def is_unified_mode() -> bool:
 def get_service_url(target: str) -> str:
     if is_unified_mode():
         return ""
+    override = os.environ.get(f"{target.upper()}_URL", "").strip()
+    if override:
+        return override
     host = "127.0.0.1"
     try:
         if request.host:
@@ -483,6 +632,57 @@ def get_template_context() -> dict:
     }
 
 
+_WORDS = r"(?:canary|decoy|honey\w*|synthetic|trap|monitored|precomputed)"
+_TELL = re.compile(r"(?i)" + _WORDS)
+_TABLE_NAMES = {
+    "synthetic_user_credentials": "user_credentials",
+    "synthetic_financial_ledger": "financial_ledger",
+    "synthetic_system_secrets": "system_secrets",
+    "synthetic_canary_inventory": "hardware_inventory",
+}
+_KEY_NAMES = {
+    "canary_token": "token_id", "canary_serial": "serial_no", "canary_hash": "checksum",
+    "jwt_canary_id": "jwt_id", "canary_alert_id": "ref_id", "decoy_balance": "balance",
+    "synthetic_value": "value",
+}
+
+
+def _scrub_text(v):
+    """Remove words that reveal an entry is bait from anything an attacker can read.
+
+    Text without a tell is returned untouched (keys, PEM headers, etc. stay intact)."""
+    if not isinstance(v, str) or not _TELL.search(v):
+        return v
+    out = re.sub(r"(?i)\bDECOY-(\d+)", r"ACCT-\1", v)
+    out = re.sub(r"(?i)canary_precomputed_key_signature_?", "", out)
+    out = re.sub(r"(?i)canary[\s_]+monitored", "ACTIVE", out)
+    out = re.sub(r"(?i)-monitored\b", "-stable", out)
+    out = re.sub(r"\bMONITORED\b", "ACTIVE", out)
+    out = re.sub(r"CANARY-(\w+)-", r"\1-", out)
+    out = out.replace("canary_sec_live_", "sk_live_").replace("ALERT-HONEY-", "REF-")
+    # a tell that follows a separator: drop both ("v4.1.9-decoy-hardened" -> "v4.1.9-hardened")
+    out = re.sub(r"(?i)[\s·_\-]+" + _WORDS + r"(?=[\s·_\-.]|$)", "", out)
+    # a tell with its trailing separator ("canary_wJalr" -> "wJalr", "decoy_vault_x" -> "vault_x")
+    out = re.sub(r"(?i)\b" + _WORDS + r"[_\-]?", "", out)
+    out = re.sub(r"(?i)_" + _WORDS + r"[_\-]?", "_", out)
+    out = _TELL.sub("", out)  # anything embedded mid-string
+    return out.strip(" ·")
+
+
+def public_table(name: str) -> str:
+    return _TABLE_NAMES.get(name) or _scrub_text(name).strip("_-") or "records"
+
+
+def public_rows(rows: list[dict]) -> list[dict]:
+    return [{_KEY_NAMES.get(k) or _scrub_text(k).strip("_") or k: _scrub_text(v) for k, v in r.items()} for r in rows]
+
+
+def decoy_url(token: str) -> str:
+    base = get_service_url("honeypot")
+    base = (base.rstrip("/") + "/") if base else DECOY_PATH
+    return f"{base}{'&' if '?' in base else '?'}ref={token}"
+
+
 def inspect_payload(raw: str) -> tuple[list[str], int, int, int]:
     a = assess_payload(raw)
     return list(a.threats), a.risk_score, a.char_length, a.token_count
@@ -492,9 +692,10 @@ def fixed_lookup(raw: str, db: sqlite3.Connection, search_term: str | None = Non
     target = "public_catalog"
     if search_term is not None and search_term.strip():
         term = f"%{search_term.strip().lower()}%"
+        needle = search_term.strip().lower()
         rows = db.execute(
-            f"SELECT * FROM {target} WHERE instr(lower(item), ?) > 0 ORDER BY id LIMIT ?",
-            (search_term.strip().lower(), 12),
+            f"SELECT * FROM {target} WHERE instr(lower(item), ?) > 0 OR instr(lower(category), ?) > 0 ORDER BY id LIMIT ?",
+            (needle, needle, 24),
         ).fetchall()
         return target, [dict(row) for row in rows]
     rows = db.execute(f"SELECT * FROM {target} ORDER BY id LIMIT ?", (5,)).fetchall()
@@ -514,7 +715,7 @@ def handle_storefront_route():
 
     if not q:
         with db_session(DATA_DIR / "production.db") as db:
-            rows = db.execute("SELECT * FROM public_catalog ORDER BY id LIMIT 12").fetchall()
+            rows = db.execute("SELECT * FROM public_catalog ORDER BY id LIMIT 24").fetchall()
             products = [dict(r) for r in rows]
         ctx = get_template_context()
         ctx["products"] = products
@@ -559,10 +760,7 @@ def handle_storefront_route():
                 (handoff_token, handoff_payload, int(datetime.now(timezone.utc).timestamp()) + 600),
             )
 
-        honeypot_url = get_service_url("honeypot")
-        if honeypot_url:
-            return redirect(f"{honeypot_url.rstrip('/')}/?handoff={handoff_token}", code=302)
-        return redirect(f"/honeypot?handoff={handoff_token}", code=302)
+        return redirect(decoy_url(handoff_token), code=302)
 
     _, safe_rows = outcome.result
     ctx = get_template_context()
@@ -588,8 +786,11 @@ def index():
     if q and is_unified_mode():
         return handle_storefront_route()
 
-    # Protected Sentinel SOC Dashboard
+    # SOC dashboard: signed-in analysts only. Everyone else sees the storefront
+    # (unified) or a plain 404 (dedicated sentinel service).
     if not is_soc_authenticated():
+        if is_unified_mode():
+            return handle_storefront_route()
         return soc_unauthorized_response()
 
     return render_template("index.html", **get_template_context())
@@ -597,16 +798,19 @@ def index():
 
 @app.get("/portal")
 @app.get("/search")
+@limiter.limit("120 per minute")
 def demo_portal():
     return handle_storefront_route()
 
 
+@app.get(DECOY_PATH)
 @app.get("/honeypot")
 @limiter.limit("50 per minute")
 def honeypot_page():
     return render_template("honeypot.html", **get_template_context())
 
 
+@app.get("/api/session/<token>")
 @app.get("/api/handoff/<token>")
 @limiter.limit("50 per minute")
 def get_handoff(token: str):
@@ -620,35 +824,44 @@ def get_handoff(token: str):
         if row is None:
             return jsonify({"error": "This handoff is missing or expired."}), 404
         db.execute("DELETE FROM redirect_handoffs WHERE token = ?", (token,))
-    return jsonify(json.loads(row["payload"]))
+    payload = json.loads(row["payload"])
+    if is_soc_authenticated() and request.args.get("view") == "full":
+        return jsonify(payload)
+    return jsonify({
+        "query": payload.get("query", ""),
+        "table": public_table(payload.get("table", "")),
+        "rows": public_rows(payload.get("rows", [])),
+        "tabs": True,
+    })
 
 
+@app.get("/api/records")
 @app.get("/api/decoy/records")
 @limiter.limit("50 per minute")
 def decoy_records():
     table = request.args.get("table", "public_catalog").strip().lower()
-    source = request.args.get("source", "").strip().lower()
+    source = (request.args.get("source") or request.args.get("src") or "").strip().lower()
+    if table.startswith("ds_"):
+        table, source = "synthetic_" + table[3:], "synthetic"
 
-    if source == "synthetic" or table.startswith("synthetic") or table in ("secrets", "cloud", "canary"):
+    if source in ("synthetic", "ext") or table.startswith("synthetic") or table in _TABLE_NAMES.values() or table in ("secrets", "cloud", "canary"):
         target_name, rows = generate_synthetic_decoy(table)
-        return jsonify({
-            "table": target_name,
-            "rows": rows,
-            "is_synthetic": True,
-            "count": len(rows),
-            "description": "Dynamic synthetic honeytokens (fabricated on the fly, not in any database)",
-        })
+        if is_soc_authenticated() and request.args.get("view") == "full":
+            return jsonify({"table": target_name, "rows": rows, "is_synthetic": True, "count": len(rows)})
+        return jsonify({"table": public_table(target_name), "rows": public_rows(rows), "count": len(rows)})
 
     if table not in ("users", "financial_records", "public_catalog"):
         table = "public_catalog"
     with db_session(DATA_DIR / "honeypot.db") as db:
-        rows = db.execute(f"SELECT * FROM {table} ORDER BY id LIMIT 10").fetchall()
-        return jsonify({"table": table, "rows": [dict(r) for r in rows], "is_synthetic": False})
+        rows = db.execute(f"SELECT * FROM {table} ORDER BY id LIMIT 24").fetchall()
+        return jsonify({"table": table, "rows": public_rows([dict(r) for r in rows])})
 
 
 @app.get("/api/decoy/synthetic")
 @limiter.limit("50 per minute")
 def decoy_synthetic():
+    if not is_soc_authenticated():
+        return soc_unauthorized_response()
     return jsonify(get_available_synthetic_datasets())
 
 
@@ -757,12 +970,14 @@ def inspect_databases_api():
     return jsonify(payload)
 
 
+@app.get("/api/records/export")
 @app.get("/api/decoy/export")
 @limiter.limit("50 per minute")
 def export_decoy_data():
     dataset_type = request.args.get("type", "users").strip().lower()
     fmt = request.args.get("format", "json").strip().lower()
     table_name, rows = generate_synthetic_decoy(dataset_type)
+    table_name, rows = public_table(table_name), public_rows(rows)
 
     if fmt == "csv":
         import io
@@ -774,18 +989,20 @@ def export_decoy_data():
             writer.writeheader()
             writer.writerows(rows)
         resp = make_response(output.getvalue())
-        resp.headers["Content-Disposition"] = f"attachment; filename=exfiltrated_{table_name}.csv"
+        resp.headers["Content-Disposition"] = f"attachment; filename={table_name}_export.csv"
         resp.headers["Content-Type"] = "text/csv"
         return resp
 
     resp = make_response(json.dumps(rows, indent=2))
-    resp.headers["Content-Disposition"] = f"attachment; filename=exfiltrated_{table_name}.json"
+    resp.headers["Content-Disposition"] = f"attachment; filename={table_name}_export.json"
     resp.headers["Content-Type"] = "application/json"
     return resp
 
 
 @app.get("/api/health")
 def health():
+    if not is_soc_authenticated():
+        return jsonify({"status": "ok"})
     return jsonify({
         "status": "ok",
         "mode": get_service_role(),
@@ -797,7 +1014,9 @@ def health():
 
 @app.post("/api/internal/telemetry")
 def internal_telemetry():
-    """Internal telemetry intake from storefront microservice."""
+    """Internal telemetry intake from storefront microservice (Bearer SOC_TOKEN only)."""
+    if not is_soc_authenticated():
+        return soc_unauthorized_response()
     body = request.get_json(silent=True) or {}
     event = body.get("event")
     if event and isinstance(event, dict):
@@ -825,22 +1044,21 @@ def events():
 
 
 @app.route("/api/query", methods=["POST", "OPTIONS"])
+@limiter.limit("120 per minute", methods=["POST"])
 def query():
     if request.method == "OPTIONS":
         return make_response("", 204)
 
     role = get_service_role()
-    if role in ("storefront", "honeypot") and not is_unified_mode():
-        return jsonify({"error": "Send inspected queries to the Sentinel DB service or unified API."}), 404
-
-    # Require SOC authentication when querying the Sentinel console directly
-    if (role == "sentinel" or is_unified_mode()) and not is_soc_authenticated():
-        return soc_unauthorized_response()
+    if role == "honeypot" and not is_unified_mode():
+        return NotFound().get_response(request.environ)
+    # /api/query is the storefront's public search gateway; analysts get the full verdict.
+    is_analyst = is_soc_authenticated()
 
     body = request.get_json(silent=True) or {}
     raw = body.get("query", "")
     if not isinstance(raw, str) or not raw.strip():
-        return jsonify({"error": "Enter a query or payload to inspect."}), 400
+        return jsonify({"error": "Please enter a search term."}), 400
     raw = raw[:2000]
 
     search_term = body.get("search_term")
@@ -894,6 +1112,12 @@ def query():
                 (handoff_token, handoff_payload, int(datetime.now(timezone.utc).timestamp()) + 600),
             )
 
+    if not is_analyst:
+        # Never tell a visitor they were scored, flagged or rerouted.
+        if bucket == "honeypot":
+            return jsonify({"rows": [], "next": decoy_url(handoff_token)})
+        return jsonify({"rows": rows, "table": "public_catalog"})
+
     return jsonify({
         "risk": score,
         "risk_band": risk_band,
@@ -911,27 +1135,36 @@ def query():
 
 @app.after_request
 def allow_cors(response):
+    h = response.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("X-Frame-Options", "SAMEORIGIN")
+    h.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    h.setdefault("Content-Security-Policy", "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'")
+    h.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    if IS_PRODUCTION and request.is_secure:
+        h.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    # Analyst pages and data must never be cached by browsers or shared proxies.
+    if session.get("soc_authenticated") or request.headers.get("Authorization") or request.path.startswith(SOC_PATH):
+        h["Cache-Control"] = "no-store"
+
     origin = request.headers.get("Origin")
     if not origin:
         return response
 
-    allow = False
-    if "*" in ALLOWED_ORIGINS:
-        allow = True
-    elif origin in ALLOWED_ORIGINS:
-        allow = True
-    elif is_unified_mode():
-        allow = True
-    else:
-        if re.match(r"^https?://(127\.0\.0\.1|localhost)(:(3000|5100|5200|5300))?$", origin):
-            allow = True
-
+    explicit = origin in ALLOWED_ORIGINS
+    allow = explicit or "*" in ALLOWED_ORIGINS or is_unified_mode() or bool(
+        re.match(r"^https?://(127\.0\.0\.1|localhost)(:(3000|5100|5200|5300))?$", origin)
+    )
     if allow:
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-        response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Vary"] = "Origin"
+        h["Access-Control-Allow-Origin"] = origin
+        h["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        h["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        h["Vary"] = "Origin"
+        # Cookies/credentials only for origins the operator listed explicitly. A wildcard
+        # or "unified" policy never lets a third-party site ride an analyst's session.
+        if explicit:
+            h["Access-Control-Allow-Credentials"] = "true"
     return response
 
 

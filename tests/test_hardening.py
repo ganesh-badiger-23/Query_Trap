@@ -88,16 +88,21 @@ class TestHardeningArchitecture(unittest.TestCase):
         app.config["ENFORCE_SOC_AUTH_IN_TESTS"] = True
         sentinel_env = {"HTTP_HOST": "127.0.0.1:3000"}
 
-        # 1. Unauthenticated request to SOC index should return 401 with WWW-Authenticate
-        res_unauth = self.client.get("/", environ_base=sentinel_env)
-        self.assertEqual(res_unauth.status_code, 401)
-        self.assertIn("WWW-Authenticate", res_unauth.headers)
-        self.assertIn("Basic realm", res_unauth.headers["WWW-Authenticate"])
+        # 1. On a dedicated sentinel service an unauthenticated SOC index is a plain 404
+        import backend.app as backend_app
+        previous_role = backend_app.SERVICE_ROLE
+        backend_app.SERVICE_ROLE = "sentinel"
+        try:
+            res_unauth = self.client.get("/", environ_base=sentinel_env)
+            self.assertEqual(res_unauth.status_code, 404)
+            self.assertNotIn("WWW-Authenticate", res_unauth.headers)
+            self.assertNotIn(b"entinel", res_unauth.data)
 
-        # 2. Unauthenticated request to /api/events should return 401 JSON
-        api_unauth = self.client.get("/api/events", environ_base=sentinel_env)
-        self.assertEqual(api_unauth.status_code, 401)
-        self.assertEqual(api_unauth.get_json()["error"], "Unauthorized")
+            # 2. Unauthenticated /api/events is also a plain 404
+            api_unauth = self.client.get("/api/events", environ_base=sentinel_env)
+            self.assertEqual(api_unauth.status_code, 404)
+        finally:
+            backend_app.SERVICE_ROLE = previous_role
 
         # 3. Authenticated request with HTTP Basic Auth (admin / sentinel_sec_2026) -> 200 OK
         creds = base64.b64encode(f"{SOC_USERNAME}:{SOC_PASSWORD}".encode()).decode()

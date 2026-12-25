@@ -1,9 +1,9 @@
 (async () => {
   const $ = id => document.getElementById(id);
-  const token = new URLSearchParams(location.search).get('handoff');
+  const token = new URLSearchParams(location.search).get('ref');
   let result = (() => {
     try {
-      return JSON.parse(sessionStorage.getItem('honeypotResult') || 'null');
+      return JSON.parse(sessionStorage.getItem('explorerState') || 'null');
     } catch {
       return null;
     }
@@ -11,10 +11,10 @@
 
   if (token) {
     try {
-      const response = await fetch(`/api/handoff/${encodeURIComponent(token)}`);
+      const response = await fetch(`/api/session/${encodeURIComponent(token)}`);
       if (response.ok) {
         result = await response.json();
-        sessionStorage.setItem('honeypotResult', JSON.stringify(result));
+        sessionStorage.setItem('explorerState', JSON.stringify(result));
       }
     } catch {
       result = null;
@@ -31,11 +31,11 @@
   let filtered = [...rows], sortKey = '', sortAsc = true;
   const title = s => String(s || '').replaceAll('_', ' ').replace(/\b\w/g, c => c.toUpperCase());
 
-  const CANARY_KEYS = new Set([
-    'canary_token',
-    'canary_serial',
-    'canary_hash',
-    'jwt_canary_id',
+  const SENSITIVE_KEYS = new Set([
+    'token_id',
+    'serial_no',
+    'checksum',
+    'jwt_id',
     'api_secret',
     'access_key_id',
     'password_hash',
@@ -44,8 +44,8 @@
     'swift_bic'
   ]);
 
-  function isCanaryField(key) {
-    return CANARY_KEYS.has(key) || key.startsWith('canary_');
+  function isSensitiveField(key) {
+    return SENSITIVE_KEYS.has(key) || false;
   }
 
   function syncDisplayMetadata() {
@@ -70,7 +70,7 @@
       $('recordCaption').textContent = `${title(result.table || 'database')} · ${rows.length} records retrieved`;
       $('activityTime').textContent = 'Just now';
 
-      if (result.is_synthetic) {
+      if (result.tabs) {
         const tabs = $('datasetTabs');
         if (tabs) tabs.classList.remove('hidden');
       }
@@ -85,7 +85,7 @@
       const th = document.createElement('th');
       th.textContent = `${title(key)}${sortKey === key ? (sortAsc ? ' ↑' : ' ↓') : ' ↕'}`;
       th.title = 'Sort by ' + title(key);
-      th.className = 'sortable' + (isCanaryField(key) ? ' canary-col' : '');
+      th.className = 'sortable' + (isSensitiveField(key) ? ' mono-col' : '');
       th.addEventListener('click', () => {
         sortAsc = sortKey === key ? !sortAsc : true;
         sortKey = key;
@@ -129,9 +129,9 @@
         if (key === 'id') td.className = 'hp-id';
         if (key === 'balance') td.className = 'hp-balance';
         
-        if (isCanaryField(key)) {
+        if (isSensitiveField(key)) {
           const badge = document.createElement('span');
-          badge.className = 'canary-cell';
+          badge.className = 'mono-cell';
           badge.textContent = String(row[key] ?? '');
           td.append(badge);
         } else if (key === 'role') {
@@ -167,8 +167,8 @@
         content = document.createElement('b');
       label.textContent = title(key);
       content.textContent = String(value ?? '');
-      if (isCanaryField(key)) {
-        content.className = 'canary-cell';
+      if (isSensitiveField(key)) {
+        content.className = 'mono-cell';
       }
       group.append(label, content);
       fields.append(group);
@@ -186,7 +186,7 @@
 
   async function loadDataset(datasetName) {
     try {
-      const res = await fetch(`/api/decoy/records?table=synthetic_${encodeURIComponent(datasetName)}&source=synthetic`);
+      const res = await fetch(`/api/records?table=ds_${encodeURIComponent(datasetName)}`);
       if (res.ok) {
         const data = await res.json();
         if (data.rows && data.rows.length) {
@@ -194,7 +194,7 @@
           cols = Object.keys(rows[0]);
           if (!result) result = {};
           result.table = data.table;
-          result.is_synthetic = true;
+          result.tabs = true;
           $('recordCaption').textContent = `${title(data.table)} · ${rows.length} records retrieved`;
           syncDisplayMetadata();
           render();
@@ -220,8 +220,8 @@
     $('refreshBtn').classList.add('is-refreshing');
     try {
       const targetTable = result?.table || 'users';
-      const source = result?.is_synthetic ? '&source=synthetic' : '';
-      const res = await fetch(`/api/decoy/records?table=${encodeURIComponent(targetTable)}${source}`);
+      const source = result?.tabs ? '&src=ext' : '';
+      const res = await fetch(`/api/records?table=${encodeURIComponent(targetTable)}${source}`);
       if (res.ok) {
         const data = await res.json();
         if (data.rows && data.rows.length) {

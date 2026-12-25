@@ -476,6 +476,9 @@
     if (!events.some(x => x.id === evt.id)) events.push(evt);
     if (newCounts) counts = newCounts;
     else { counts[evt.bucket] = (counts[evt.bucket] || 0) + 1; }
+    if (evt.bucket === 'honeypot') {
+      notify(`⚠ Threat diverted to honeypot · risk ${evt.risk ?? evt.score ?? ''}`.trim());
+    }
     if (events.length > 200) events = events.slice(-200);
     paint();
   }
@@ -567,6 +570,47 @@
     counts = data.counts || counts;
     paint();
   }).catch(() => notify('Could not load event history.'));
+
+  // --- UI polish: host label, animated counters, scroll-spy nav, mobile menu ---
+  const hostEl = $('sentinelHost');
+  if (hostEl) hostEl.textContent = location.host;
+
+  const shown = new WeakMap();
+  new MutationObserver(muts => muts.forEach(m => {
+    const el = m.target.nodeType === 3 ? m.target.parentElement : m.target;
+    if (!el || !el.classList.contains('stat-value') && !el.closest('.stat-value')) return;
+    const to = parseFloat(el.textContent);
+    if (isNaN(to)) return;
+    const from = shown.get(el) ?? 0;
+    shown.set(el, to);
+    if (from === to || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    el.classList.add('bump');
+    setTimeout(() => el.classList.remove('bump'), 400);
+  })).observe(document.querySelector('.stats-grid'), { childList: true, characterData: true, subtree: true });
+
+  const links = [...document.querySelectorAll('.nav-item[href^="#"]')];
+  const targets = links.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  if ('IntersectionObserver' in window && targets.length) {
+    const io = new IntersectionObserver(entries => entries.forEach(en => {
+      if (!en.isIntersecting) return;
+      links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + en.target.id));
+      const crumb = document.querySelector('.breadcrumbs b');
+      const active = links.find(a => a.classList.contains('active'));
+      if (crumb && active) crumb.textContent = [...active.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+    }), { rootMargin: '-30% 0px -60% 0px' });
+    targets.forEach(t => io.observe(t));
+  }
+
+  const toggle = $('menuToggle'), side = $('sidebar'), scrim = $('scrim');
+  const setMenu = open => {
+    side.classList.toggle('open', open);
+    scrim.classList.toggle('show', open);
+    toggle.setAttribute('aria-expanded', String(open));
+  };
+  toggle.addEventListener('click', () => setMenu(!side.classList.contains('open')));
+  scrim.addEventListener('click', () => setMenu(false));
+  links.forEach(a => a.addEventListener('click', () => setMenu(false)));
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') setMenu(false); });
 
   function tick() {
     $('clock').textContent = `${new Date().toLocaleTimeString([], { hour12: false })} LOCAL`;
