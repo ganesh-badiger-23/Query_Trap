@@ -46,3 +46,10 @@ pnpm-debug.log*
 *.swo
 .DS_Store
 Thumbs.db
+
+# Generated SQLite databases (seeded on first run)
+data/*.db
+data/*.db-*
+
+# Recorded demo output
+demo/

@@ -1,0 +1,17 @@
+# Render blueprint: one-click deploy of the unified service.
+services:
+  - type: web
+    name: query-trap
+    runtime: docker
+    healthCheckPath: /api/health
+    envVars:
+      - { key: QUERY_TRAP_ENV, value: production }
+      - { key: SERVICE_ROLE, value: unified }
+      - { key: TRUST_PROXY, value: "1" }
+      - { key: SECRET_KEY, generateValue: true }
+      - { key: SOC_PASSWORD, generateValue: true }
+      - { key: SOC_TOKEN, generateValue: true }
+    disk:
+      name: query-data
+      mountPath: /app/data
+      sizeGB: 1

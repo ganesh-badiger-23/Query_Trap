@@ -1,77 +1,80 @@
-services:
-  # Option 1: Unified single-service deployment (Recommended for standard cloud containers)
-  # Dashboard on /, Storefront on /portal, Honeypot on /honeypot
-  query-trap-unified:
-    build: .
-    container_name: query_trap_unified
-    ports:
-      - "5100:5100"
-    environment:
-      - PORT=5100
-      - HOST=0.0.0.0
-      - SERVICE_ROLE=unified
-      - SECRET_KEY=production-secret-change-me
-      - ALLOWED_ORIGINS=*
-    volumes:
-      - query_data:/app/data
-    restart: unless-stopped
-    profiles: ["unified", "default"]
+# Query Trap / Sentinel DB
+#
+#   cp .env.example .env     # then set SECRET_KEY, SOC_PASSWORD, SOC_TOKEN
+#   docker compose up -d --build                         # unified (default)
+#   docker compose --profile multi-service up -d --build # 3-port architecture
+x-common: &common
+  build: .
+  restart: unless-stopped
+  environment: &env
+    HOST: 0.0.0.0
+    QUERY_TRAP_ENV: ${QUERY_TRAP_ENV:-production}
+    SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+    SOC_USERNAME: ${SOC_USERNAME:-admin}
+    SOC_PASSWORD: ${SOC_PASSWORD:?Set SOC_PASSWORD in .env}
+    SOC_TOKEN: ${SOC_TOKEN:?Set SOC_TOKEN in .env}
+    # Secret analyst login path (optional; derived from SOC_TOKEN in production if unset)
+    SOC_PATH: ${SOC_PATH:-}
+    DECOY_PATH: ${DECOY_PATH:-data-explorer}
+    # Plain-HTTP local runs need non-secure cookies; leave 0 behind HTTPS.
+    INSECURE_COOKIES: ${INSECURE_COOKIES:-1}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+  volumes:
+    - query_data:/app/data
 
-  # Option 2: 3-Service Microservice Deployment (Exact 3-Port Architecture)
-  # Sentinel DB: http://localhost:5100
-  # Storefront:  http://localhost:5200
-  # Honeypot:    http://localhost:5300
-  sentinel:
-    build: .
-    container_name: query_trap_sentinel
+services:
+  # Unified: dashboard on /, storefront on /portal, honeypot on /honeypot
+  query-trap:
+    <<: *common
+    container_name: query_trap
     ports:
-      - "5100:5100"
+      - "${PORT:-5100}:5100"
     environment:
-      - PORT=5100
-      - HOST=0.0.0.0
-      - SERVICE_ROLE=sentinel
-      - SENTINEL_URL=http://localhost:5100/
-      - STOREFRONT_URL=http://localhost:5200/
-      - HONEYPOT_URL=http://localhost:5300/
-      - ALLOWED_ORIGINS=http://localhost:5200,http://127.0.0.1:5200
-    volumes:
-      - query_data:/app/data
-    restart: unless-stopped
+      <<: *env
+      PORT: 5100
+      SERVICE_ROLE: unified
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
+    profiles: ["default", "unified"]
+
+  # 3-service layout: Sentinel :5100, Storefront :5200, Honeypot :5300
+  sentinel:
+    <<: *common
+    container_name: query_trap_sentinel
+    ports: ["5100:5100"]
+    environment:
+      <<: *env
+      PORT: 5100
+      SERVICE_ROLE: sentinel
+      SENTINEL_URL: ${SENTINEL_URL:-http://localhost:5100/}
+      STOREFRONT_URL: ${STOREFRONT_URL:-http://localhost:5200/}
+      HONEYPOT_URL: ${HONEYPOT_URL:-http://localhost:5300/}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5200,http://127.0.0.1:5200}
     profiles: ["multi-service"]
 
   storefront:
-    build: .
+    <<: *common
     container_name: query_trap_storefront
-    ports:
-      - "5200:5200"
+    ports: ["5200:5200"]
     environment:
-      - PORT=5200
-      - HOST=0.0.0.0
-      - SERVICE_ROLE=storefront
-      - SENTINEL_URL=http://localhost:5100/
-      - STOREFRONT_URL=http://localhost:5200/
-      - HONEYPOT_URL=http://localhost:5300/
-    volumes:
-      - query_data:/app/data
-    restart: unless-stopped
+      <<: *env
+      PORT: 5200
+      SERVICE_ROLE: storefront
+      SENTINEL_URL: ${SENTINEL_URL:-http://sentinel:5100/}
+      STOREFRONT_URL: ${STOREFRONT_URL:-http://localhost:5200/}
+      HONEYPOT_URL: ${HONEYPOT_URL:-http://localhost:5300/}
     profiles: ["multi-service"]
 
   honeypot:
-    build: .
+    <<: *common
     container_name: query_trap_honeypot
-    ports:
-      - "5300:5300"
+    ports: ["5300:5300"]
     environment:
-      - PORT=5300
-      - HOST=0.0.0.0
-      - SERVICE_ROLE=honeypot
-      - STOREFRONT_URL=http://localhost:5200/
-      - HONEYPOT_URL=http://localhost:5300/
-    volumes:
-      - query_data:/app/data
-    restart: unless-stopped
+      <<: *env
+      PORT: 5300
+      SERVICE_ROLE: honeypot
+      STOREFRONT_URL: ${STOREFRONT_URL:-http://localhost:5200/}
+      HONEYPOT_URL: ${HONEYPOT_URL:-http://localhost:5300/}
     profiles: ["multi-service"]
 
 volumes:
   query_data:
-

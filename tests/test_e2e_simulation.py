@@ -83,7 +83,7 @@ class TestEndToEndSimulation(unittest.TestCase):
         token = data["handoff"]
 
         # 1. Honeypot service (5300) consumes the handoff token
-        hp_res = self.honeypot_req("get", f"/api/handoff/{token}")
+        hp_res = self.honeypot_req("get", f"/api/handoff/{token}?view=full")
         self.assertEqual(hp_res.status_code, 200)
         hp_data = hp_res.get_json()
         self.assertEqual(hp_data["bucket"], "honeypot")
@@ -91,7 +91,7 @@ class TestEndToEndSimulation(unittest.TestCase):
         self.assertGreater(len(hp_data["rows"]), 0)
 
         # 2. Token should be deleted from DB (single-use guarantee)
-        replay_res = self.honeypot_req("get", f"/api/handoff/{token}")
+        replay_res = self.honeypot_req("get", f"/api/handoff/{token}?view=full")
         self.assertEqual(replay_res.status_code, 404)
 
         # 3. Sentinel telemetry on 5100 should record this attack
